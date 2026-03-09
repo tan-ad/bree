@@ -1,0 +1,17 @@
+{
+  "weights": {
+    "income_within_tolerance": 40,
+    "healthy_cash_reserve": 30,
+    "low_loan_to_income": 30
+  },
+  "thresholds": {
+    "approval": 75,
+    "denial": 40
+  },
+  "rules": {
+    "income_tolerance_ratio": 0.1,
+    "cash_reserve_min_ratio": 0.2,
+    "loan_to_income_max_ratio": 0.5
+  }
+}
+
