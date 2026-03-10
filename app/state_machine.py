@@ -10,8 +10,8 @@ VALID_TRANSITIONS: dict[str, list[str]] = {
     "flagged_for_review": ["approved", "denied", "partially_approved"],
     "approved": ["disbursement_queued"],
     "partially_approved": ["disbursement_queued"],
-    "disbursement_queued": ["disbursed", "disbursement_failed"],
-    "disbursement_failed": ["disbursement_queued"],
+    "disbursement_queued": ["disbursed", "disbursement_failed", "flagged_for_review"],
+    "disbursement_failed": ["disbursement_queued", "flagged_for_review"],
 }
 
 
@@ -37,4 +37,3 @@ def transition_application(
         (new_status, application_id),
     )
     return new_status
-
