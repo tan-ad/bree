@@ -1,117 +1,132 @@
-# Design Document: AI-Powered Loan Application Processor
+# AI-Powered Loan Application Processor
 
-## 1. Overview & Architecture
-This project is a lightweight, strictly-typed backend service for processing loan applications. It implements a scoring engine, an enforced state machine, and a robust webhook layer. 
+Backend take-home implementation for scoring, strict state transitions, disbursement webhook orchestration, duplicate prevention, and admin review workflows.
 
-**Tech Stack:**
-*   **Language:** Python 3.10+
-*   **Web Framework:** FastAPI (Provides automatic OpenAPI docs, Pydantic validation for structured data, and fast routing)
-*   **Database:** SQLite (`sqlite3` standard library) - No heavy ORMs to keep the footprint minimal.
-*   **Configuration:** `config.json` for scoring weights and thresholds.
+## Setup
 
----
-
-## 2. Resolving Deliberate Ambiguities
-
-### A. The Income Tolerance Ambiguity (10%)
-**Interpretation:** A **±10% mathematical window** in either direction. 
-**Formula:** `abs(stated_income - documented_income) / stated_income <= 0.10`
-**Defense (for Loom):** Applicants frequently estimate their income slightly wrong in both directions. Sometimes they report net instead of gross (resulting in documented being *higher* than stated), and sometimes they round up generously (resulting in documented being *lower*). A bidirectional 10% tolerance handles natural human error fairly while preventing egregious fraud.
-
-### B. The Retry vs. Audit Trail Conflict
-**The Conflict:** Product wants auto-retries on failure. Finance wants a unique audit record per retry. Engineering requires idempotency (same `transaction_id` = no-op).
-**The Resolution:** 
-1. The `audit_logs` database table uses a freshly generated `UUID` as its primary key (satisfying Finance's need for a unique ID per log).
-2. The table also stores the `transaction_id` from the webhook payload.
-3. **Idempotency check:** When a webhook arrives, we query `audit_logs` for the `transaction_id`. If it exists, we raise a `WebhookReplayError`, catch it, and return a `200 OK` without changing state. 
-4. **Retry handling:** For an actual *retry* to be valid, the external disbursement system must send a *new* `transaction_id` for the subsequent attempt. This allows us to log a new row in `audit_logs`, map it to the application, and transition the state machine again.
-
----
-
-## 3. Data Models (SQLite)
-
-### Table: `applications`
-| Column | Type | Description |
-| :--- | :--- | :--- |
-| `id` | TEXT (UUID) | Primary Key |
-| `email` | TEXT | Applicant email |
-| `loan_amount` | INTEGER | Requested amount |
-| `status` | TEXT | Current state machine status |
-| `score` | INTEGER | Calculated rubric score |
-| `created_at` | DATETIME | Timestamp for 5-minute duplicate check |
-*(Note: Additional fields from the payload like `stated_income`, `bank_ending_balance`, etc., are also stored here for admin review purposes).*
-
-### Table: `audit_logs`
-| Column | Type | Description |
-| :--- | :--- | :--- |
-| `id` | TEXT (UUID) | Primary Key (Finance Unique Retry ID) |
-| `application_id` | TEXT (UUID) | Foreign Key -> `applications.id` |
-| `transaction_id` | TEXT | Provided by webhook |
-| `status` | TEXT | `success` or `failed` |
-| `created_at` | DATETIME | Timestamp of webhook receipt |
-
----
-
-## 4. Application State Machine
-
-The state machine is strictly enforced using a Python dictionary mapping states to allowed transitions.
-
-```python
-VALID_TRANSITIONS = {
-    "submitted": ["processing"],
-    "processing":["approved", "denied", "flagged_for_review"],
-    "flagged_for_review":["approved", "denied", "partially_approved"],
-    "approved": ["disbursement_queued"],
-    "partially_approved": ["disbursement_queued"],
-    "disbursement_queued":["disbursed", "disbursement_failed"],
-    "disbursement_failed": ["disbursement_queued"]
-}
-```
-**Mid-Spec Migration Handling:** The product requirement to add `partially_approved` was accommodated simply by adding it to the `flagged_for_review` allowed transitions and allowing it to proceed to `disbursement_queued`. Because the state transitions are centrally defined, existing "in-flight" applications are not broken by this addition.
-
----
-
-## 5. Core Workflows
-
-### 1. Application Submission (`POST /applications`)
-1. **Duplicate Check:** Query DB for `email == payload.email` AND `loan_amount == payload.loan_amount` AND `created_at > (NOW - 5 minutes)`. Raise `DuplicateApplicationError` if found.
-2. **Initialize:** Insert into DB with status `submitted`.
-3. **Transition:** Update status to `processing`.
-4. **Score:** Load `config.json`. Calculate rubric.
-5. **Decide:** Compare score to configured thresholds. Transition to `approved`, `denied`, or `flagged_for_review`.
-6. **Queue (if approved):** Transition to `disbursement_queued`.
-
-### 2. Webhook Processing (`POST /webhook/disbursement`)
-1. **Idempotency Check:** Search `audit_logs` for `transaction_id`. If found, raise `WebhookReplayError`.
-2. **Log Audit:** Generate new UUID, insert record into `audit_logs`.
-3. **Transition State:** Move application from `disbursement_queued` to either `disbursed` or `disbursement_failed`.
-
----
-
-## 6. Error Handling
-
-String-based exceptions are forbidden. The following custom classes inherit from Python's base `Exception` and are caught by FastAPI exception handlers to return standard HTTP responses.
-
-```python
-class InvalidStateTransitionError(Exception):
-    """Raised when an illegal state change is attempted."""
-
-class DuplicateApplicationError(Exception):
-    """Raised when same email/amount is submitted within 5 mins."""
-
-class WebhookReplayError(Exception):
-    """Raised to silently handle idempotent webhook replays."""
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload
 ```
 
----
+## Architecture
 
-## 7. Answers to "Open Questions" (Prep for Loom Video)
+- FastAPI for typed request/response validation and endpoint routing.
+- SQLite (`sqlite3`) for persistence.
+- Config-driven scoring thresholds/weights and operational settings via `config.json`.
+- Explicit state machine in `app/state_machine.py` (transitions are enforced, not inferred).
 
-*   **What happens if a disbursement webhook never arrives? How long do you wait?**
-    *   *Answer:* I would implement a CRON job or background worker that sweeps for applications stuck in `disbursement_queued` for > 24 hours. It would flag them for manual review or trigger an alert to the engineering team, as this indicates an upstream failure with the payment provider.
-*   **If you changed scoring weights, would existing approved applications need re-evaluating?**
-    *   *Answer:* No. State machines represent the *immutable history* of a decision at a specific point in time. Applications already in `approved` or `disbursed` states remain valid based on the policies active at their time of submission.
-*   **How would you extend this to support multiple document types?**
-    *   *Answer:* I would abstract the "Income Verification" module into a strategy pattern. Instead of a hardcoded JSON check, the system would look at a `document_type` field and route to a specific parser (e.g., `TaxReturnVerifier`, `OfferLetterVerifier`), returning a standardized `verified_income` integer back to the scoring engine.
-*   **What would you change if this needed to handle 10,000 applications per day?**
-    *   *Answer:* I would replace SQLite with PostgreSQL to handle concurrent database writes. I would also decouple the scoring engine from the HTTP request cycle using a message broker (like RabbitMQ or Redis/Celery) so the API instantly returns a `202 Accepted` and processes the scoring asynchronously.
+## Ambiguity Decisions
+
+### Income verification tolerance (10%)
+Interpretation is a symmetric ±10% window:
+
+`abs(stated_monthly_income - documented_monthly_income) / stated_monthly_income <= 0.10`
+
+This handles normal reporting variance in either direction while still rejecting major inconsistencies.
+
+### Retry idempotency vs audit trail
+- Replay protection is keyed by `transaction_id` in `audit_logs` (unique index).
+- Every new retry attempt must use a new `transaction_id`, so each attempt gets a distinct audit log row (`id` is a UUID).
+- Replayed `transaction_id` returns `200` and performs no state change.
+
+## Data Model
+
+### `applications`
+- `id` (UUID text PK)
+- Applicant snapshot fields:
+  - `applicant_name`, `email`, `loan_amount`, `stated_monthly_income`, `employment_status`
+  - `documented_monthly_income`, `bank_ending_balance`, `bank_has_overdrafts`, `bank_has_consistent_deposits`
+  - `monthly_withdrawals`, `monthly_deposits`
+- Workflow fields:
+  - `status`, `score`, `score_breakdown_json`, `created_at`
+  - `review_note`, `reviewed_by`, `reviewed_at`
+  - `disbursement_queued_at`, `disbursement_attempt_count`, `last_disbursement_webhook_at`
+  - `manual_review_reason`
+
+### `audit_logs`
+- `id` (UUID text PK)
+- `application_id` (FK to `applications.id`)
+- `transaction_id` (unique, idempotency key)
+- `status` (`success` | `failed`)
+- `webhook_timestamp` (provider timestamp from payload)
+- `created_at` (ingestion timestamp)
+
+## Scoring Engine
+
+Scoring factors (weights from `config.json`):
+- Income Verification: 30
+- Income Level: 25
+- Account Stability: 20
+- Employment Status: 15
+- Debt-to-Income: 10
+
+Threshold policy:
+- `score >= approval` => `approved`
+- `score < review_min` => `denied`
+- otherwise => `flagged_for_review`
+
+Extra rule in config:
+- If all financial document signals are missing and `require_manual_review_when_documents_missing=true`, the application is flagged for review unless it already meets auto-approval.
+
+## State Machine
+
+```text
+submitted -> processing -> approved | denied | flagged_for_review
+flagged_for_review -> approved | denied | partially_approved
+approved -> disbursement_queued
+partially_approved -> disbursement_queued
+disbursement_queued -> disbursed | disbursement_failed | flagged_for_review
+disbursement_failed -> disbursement_queued | flagged_for_review
+```
+
+Invalid transitions raise `InvalidStateTransitionError` and return a structured 409.
+
+## Endpoints
+
+### Application submission
+- `POST /applications`
+  - Rejects duplicate `email + loan_amount` within 5 minutes.
+  - Duplicate response includes `original_application_id`.
+
+### Disbursement webhook
+- `POST /webhook/disbursement`
+  - Payload:
+    - `application_id`
+    - `status`: `success | failed`
+    - `transaction_id`
+    - `timestamp` (ISO8601)
+  - Replay of same `transaction_id` => idempotent `200`, no state change.
+  - On repeated failures up to configured max retry attempts, application escalates to `flagged_for_review`.
+  - Timeout sweep: queued disbursements older than configured timeout are auto-flagged for manual review.
+
+### Admin endpoints (HTTP Basic)
+- `GET /admin/applications?status=...`
+- `GET /admin/applications/{id}`
+- `POST /admin/applications/{id}/review`
+  - Body: `{"action":"approve|deny|partially_approve","note":"..." }`
+  - `approve` and `partially_approve` are queued for disbursement.
+
+Credentials are configured in `config.json` under `admin_auth`.
+
+## Webhook Simulator
+
+Run:
+
+```bash
+python simulate_disbursement.py --application-id <APP_ID> --mode all
+```
+
+Modes:
+- `success`
+- `failure`
+- `replay`
+- `all` (runs all three)
+
+## Tradeoffs
+
+- SQLite keeps the implementation compact and easy to run locally, but is not intended for high write concurrency.
+- State is persisted as immutable snapshots (`score_breakdown_json` + applicant inputs) to avoid re-scoring historical records under changed policies.
+- Timeout/retry escalation is implemented as in-request sweep logic for local simplicity. Production would move this to scheduled workers.
